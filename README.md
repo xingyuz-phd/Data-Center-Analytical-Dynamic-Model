@@ -101,7 +101,7 @@ If you use the RMS model or the analyses in this repository, please cite the acc
 
 ```bibtex
 @misc{Zhao2026DCRMS,
-  author        = {Zhao, Xingyu and Zhao, Junbo and Tang, Yingyi},
+  author        = {Zhao, Xingyu and Tang, Yingyi and Zhao, Junbo},
   title         = {Dynamic Modeling of Data Center Computing Loads for Power System Studies: From {EMT} to {RMS}},
   year          = {2026},
   month         = nov,
