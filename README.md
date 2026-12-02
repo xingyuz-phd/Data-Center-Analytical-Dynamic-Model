@@ -101,10 +101,16 @@ If you use the RMS model or the analyses in this repository, please cite the acc
 
 ```bibtex
 @misc{Zhao2026DCRMS,
-  author = {Zhao, Xingyu and Zhao, Junbo and Tang, Yingyi},
-  title  = {Dynamic Modeling of Data Center Computing Loads for Power System Studies: From {EMT} to {RMS}},
-  year   = {2026},
-  note   = {Preprint under review}
+  author        = {Zhao, Xingyu and Zhao, Junbo and Tang, Yingyi},
+  title         = {Dynamic Modeling of Data Center Computing Loads for Power System Studies: From {EMT} to {RMS}},
+  year          = {2026},
+  month         = nov,
+  eprint        = {2604.06624v2},
+  archivePrefix = {arXiv},
+  primaryClass  = {eess.SY},
+  doi           = {10.48550/arXiv.2604.06624},
+  url           = {https://arxiv.org/abs/2604.06624v2},
+  note          = {Preprint under review}
 }
 ```
 
