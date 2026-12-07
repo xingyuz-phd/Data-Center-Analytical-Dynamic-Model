@@ -9,7 +9,7 @@ The PSCAD cases used to benchmark the RMS model are based on the [Generic EMT Mo
 This repository accompanies the following paper on RMS model development, validation against EMT simulations, and analysis of how computing load fluctuations propagate to the grid.
 
 > **Dynamic Modeling of Data Center Computing Loads for Power System Studies: From EMT to RMS**  
-> Xingyu Zhao, Junbo Zhao, and Yingyi Tang  
+> Xingyu Zhao, Yingyi Tang and Junbo Zhao.    
 > Thayer School of Engineering, Dartmouth College
 
 ## Data Center Computing Load Topology
@@ -104,12 +104,12 @@ If you use the RMS model or the analyses in this repository, please cite the acc
   author        = {Zhao, Xingyu and Tang, Yingyi and Zhao, Junbo},
   title         = {Dynamic Modeling of Data Center Computing Loads for Power System Studies: From {EMT} to {RMS}},
   year          = {2026},
-  month         = nov,
-  eprint        = {2604.06624v2},
+  month         = dec,
+  eprint        = {2604.06624v3},
   archivePrefix = {arXiv},
   primaryClass  = {eess.SY},
   doi           = {10.48550/arXiv.2604.06624},
-  url           = {https://arxiv.org/abs/2604.06624v2},
+  url           = {https://arxiv.org/abs/2604.06624v3},
   note          = {Preprint under review}
 }
 ```
