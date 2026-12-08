@@ -1,8 +1,10 @@
-# DC-RMS: Data Center Computing Load RMS odels
+# DC-RMS: Data Center Computing Load RMS Models
 
 DC-RMS provides an open-source MATLAB RMS model of AI data center computing loads supplied by an uninterruptible power supply (UPS). 
 
-**November 29, 2026 update.** We reduced the order of our earlier analytical model of data center computing loads (See Main-v1 branch) to obtain a nine-state RMS-domain model. We also added comparisons between RMS and EMT simulation results.
+**November 29, 2026 update.** We reduced the order of our earlier analytical model of data center computing loads to obtain a nine-state RMS-domain model. We also added comparisons between RMS and EMT simulation results.
+
+The original analytical model used in the first version of the paper, including the SDCIB and IEEE 9-bus examples, is available in the [v1.0.0 release](https://github.com/xingyuz-phd/Data-Center-Analytical-Dynamic-Model/releases/tag/v1.0.0).
 
 The PSCAD cases used to benchmark the RMS model are based on the [Generic EMT Modeling of Data Center Load repository](https://github.com/xingyuz-phd/Generic-EMT-Modeling-of-Data-Center-Load).
 
