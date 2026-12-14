@@ -51682,7 +51682,7 @@ Bypass Mode: 2
         </User>
         <User classid="UserCmp" defn="master:hardlimit" id="1200714220" x="972" y="90" w="80" h="59" z="300" orient="0" link="-1" q="4" disable="false">
           <paramlist link="-1" name="" crc="16843219">
-            <param name="UL" value="1.5" />
+            <param name="UL" value="2.0" />
             <param name="LL" value="0.0" />
             <param name="COM" value="Hard_Limit" />
             <param name="Dim" value="1" />
@@ -51698,7 +51698,7 @@ Bypass Mode: 2
         </Wire>
         <User classid="UserCmp" defn="master:hardlimit" id="1114356923" x="972" y="162" w="80" h="59" z="280" orient="0" link="-1" q="4" disable="false">
           <paramlist link="-1" name="" crc="16843219">
-            <param name="UL" value="1" />
+            <param name="UL" value="2" />
             <param name="LL" value="0.0" />
             <param name="COM" value="Hard_Limit" />
             <param name="Dim" value="1" />
