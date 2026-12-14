@@ -38,7 +38,13 @@ The figure below shows the power path from the grid to the computing chips. In n
 
 ### 1. Load Transfer and Reconnection (`DC_RMS_Normal.m`)
 
-When grid voltage falls to 0.45 p.u. and the sag persists beyond the voltage ride-through (VRT) time limit, the UPS transfers to battery backup. Once grid voltage recovers, the UPS reconnects to the grid and ramps down battery support.
+Run `DC_RMS_Normal` from the `RMS` folder. The UPS now switches automatically based on the voltage ride-through (VRT) envelope. To study another sag or a sequence of disturbances, edit the time and voltage pairs in `grid_profile`. The benchmark uses a prescribed grid voltage, so it can compute the causal VRT commands before integrating the nine-state model. The EMT workbook is read only after integration for comparison.
+
+- The VRT detector approximates the three-phase RMS meter with a trailing one-cycle average of squared voltage magnitudes at 64 samples per cycle. It holds the latest reading on the 0.5 ms control grid. The power equations use the unfiltered voltage. Set `vrt_cfg.window_s = 0` for an input that already includes measurement dynamics.
+- The normal band of 0.90–1.10 p.u. resets the excursion timer. After the 1 s initialization gate, 0.2 s continuously outside the time-dependent envelope triggers backup. A continuous 0.5 s back inside the envelope initiates reconnection. A reversal cancels a pending change. At reconnection, battery support ramps down from the outgoing current. Another excursion can interrupt recovery.
+- The RMS model retains its original stepped limits using MATLAB's `next` convention through the final 2 s points. To investigate the shorter timer caps configured in the archived PSCAD library, set `vrt_cfg.lv_cap = 1` and `vrt_cfg.hv_cap = 1.5` before calling `dc_vrt`. The caps can affect prolonged excursions.
+
+For the supplied 0.45 p.u. sag the sampled model issues backup and reconnect commands at 2.2595 s and 3.5085 s, respectively. These are calculated times from the simulation start. Figure 1 shifts its horizontal origin by 1 s. The archived image below predates automatic switching. Run the script to regenerate the plots. Inspect `vrt.voltage`, `vrt.low`, `vrt.high`, `vrt.request`, `vrt.backup`, `vrt.trip` and `vrt.reconnect` for diagnostics. Run `test_dc_vrt` to check the detector without the EMT workbook.
 
 The RMS model closely tracks the EMT results for grid voltage $V_g$, grid active power $p_g$, UPS DC-link voltage $v_{dc}$, and the average power-factor-correction (PFC) capacitor voltage $v_{pfc}^{av}$. The analytical envelope $v_{pfc}^{av} \pm \Delta v_{pfc}$ closely bounds the 120 Hz ($2\omega$) ripple in the EMT voltage waveform of each phase.
 
@@ -85,6 +91,8 @@ DC-RMS/
 │   └── DC_EMT_bypass_oscillation.pscx      # 3 Hz load perturbation under weak grid
 └── RMS/                                    # MATLAB scripts, EMT reference data, and figures
     ├── DC_RMS_Normal.m                     # Figs. 1 and 2
+    ├── dc_vrt.m                            # Voltage ride-through detector and timers
+    ├── test_dc_vrt.m                       # Standalone VRT regression tests
     ├── DC_RMS_Bypass.m                     # Fig. 3
     ├── DC_RMS_Modal_Normal.m               # Figs. 4 and 5
     ├── DC_RMS_Modal_Bypass.m               # Figs. 6 and 7

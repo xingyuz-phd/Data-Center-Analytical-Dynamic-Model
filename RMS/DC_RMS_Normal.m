@@ -5,7 +5,7 @@
 %      2. tune_pi_controllers()    : Bandwidth-based PI controller tuning
 %      3. rms_datacenter_dae()     : 9-state per-unit RMS DAE formulation
 %      4. add_psu_inset()          : Zoomed inset showing 3-phase envelope around RMS
-%      5. vrt_envelope_profile()   : VRT ride-through voltage envelope
+%      5. dc_vrt()                 : Voltage sensing, VRT limits and UPS commands
 %      6. estimate_pfc_ripple()    : Second-harmonic PFC ripple consistency check
 %  - Reads: Normal_EMT_PerUnit_Data.xlsx (Sheet: 'EMT_PerUnit_Data')
 %  - Exports vector PDF figures (4 stacked panels each):
@@ -14,11 +14,11 @@
 % =========================================================================
 clear; clc; close all;
 
-%% 1. Load Unified Per-Unit EMT Dataset
-emt_file = 'Normal_EMT_PerUnit_Data.xlsx';
-T_emt = readtable(emt_file, 'Sheet', 'EMT_PerUnit_Data');
-t_emt = T_emt.Time_s;
-dt    = t_emt(2) - t_emt(1);   % 0.0005 s (0.5 ms)
+%% 1. RMS simulation clock and prescribed grid voltage
+dt = 0.5e-3;
+t_rms = (0:dt:10)';
+% Piecewise-linear [seconds, p.u.] knots. Edit these to change the sag.
+grid_profile = [0 1; 2 1; 2.055 0.45; 2.5 0.45; 3.6 1; 10 1];
 
 %% 2. System Configuration, Per-Unit Conversion & PI Controller Tuning
 cfg.M_ups      = 30;      % Parallel UPS aggregation multiplier
@@ -55,97 +55,112 @@ bw.fbw_buck = 20.0;  bw.zt_buck = 1.0;
 p    = build_per_unit_params(cfg);
 ctrl = tune_pi_controllers(p, bw);
 
-%% 3. Piecewise Integration of the RMS DAE Model (0 to 10 s)
-t_trip  = 2.2595;   % VRT trip to battery backup mode (s)
-t_recon = 3.5100;   % VRT reconnection to online mode (s)
+%% 3. Voltage-triggered UPS transfer and piecewise RMS integration
+% The grid voltage is exogenous in this benchmark. Evaluate the causal
+% detector once on the control clock, outside the adaptive ODE solver.
+% Only the detector sees the one-cycle RMS measurement. The DAE retains
+% the prescribed voltage, including the original sag and recovery ramps.
+assert(all(diff(grid_profile(:,1))>0) && grid_profile(1,1)==t_rms(1) && ...
+    grid_profile(end,1)==t_rms(end),'Grid knots must span the simulation in time order.');
+Vg_rms = interp1(grid_profile(:,1),grid_profile(:,2),t_rms,'linear');
+vrt_cfg = struct('t_init',1, 'T_delay',0.2, 'T_recon',0.5, ...
+                 'window_s',1/cfg.f_b, 'samples',64);
+vrt = dc_vrt(t_rms,Vg_rms,vrt_cfg);
+t_trip = vrt.trip;
+t_recon = vrt.reconnect;
+fprintf('VRT backup commands (s)    %s\n',mat2str(t_trip.',10));
+fprintf('VRT reconnect commands (s) %s\n',mat2str(t_recon.',10));
 
-% Event segments: {t_start, t_end, mode_name}
-segments = {
-    0.0,    1.0,    'online';
-    1.0,    1.5,    'online';
-    1.5,    2.0,    'online';
-    2.0,    2.055,  'online';
-    2.055,  t_trip, 'online';
-    t_trip, 2.5,    'backup';
-    2.5,    t_recon,'backup';
-    t_recon,3.6,    'soft_rec';
-    3.6,    6.0,    'soft_rec';
-    6.0,    6.3,    'online';
-    6.3,    7.7,    'online';
-    7.7,    8.3,    'online';
-    8.3,    9.7,    'online';
-    9.7,    10.0,   'online';
-};
-
-% Steady-state initialization at t = 0 (Pload_pu = 0.10)
+% Restart at load changes, grid ramp corners and every VRT edge. The
+% workload breakpoints below do not determine UPS mode or recovery time.
+load_breaks = [1; 1.5; 6; 6.3; 7.7; 8.3; 9.7];
+% Bracket off-grid corners so the detector and DAE see the same linear
+% interpolation of the sampled voltage even for a sub-step ramp.
+grid_ticks = grid_profile(:,1)/dt;
+corners = 1 + [floor(grid_ticks); ceil(grid_ticks); round(load_breaks/dt)];
+switches = find(diff([false; vrt.backup])~=0);
+cuts = unique([corners; switches]);
 x_curr = compute_steady_state_ic(p, ctrl, 0.10);
-
 opts = odeset('RelTol', 1e-8, 'AbsTol', 1e-10);
-N_tot = numel(t_emt);
-
-t_rms      = zeros(N_tot, 1);
-Vg_rms     = zeros(N_tot, 1);
+N_tot = numel(t_rms);
 Pg_raw     = zeros(N_tot, 1);
 Id_rms     = zeros(N_tot, 1);
+Ibat_rms   = zeros(N_tot, 1);
 Vdc_rms    = zeros(N_tot, 1);
 Vpfc_rms   = zeros(N_tot, 1);
 Peq_rms    = zeros(N_tot, 1);
 Xi_pfc_rms = zeros(N_tot, 1);
 
-cursor = 1;
-i_bat_at_recon = 0.0;
+mode_info.i_bat0 = 0;
+mode_info.t_recon = 0;
+for k = 1:numel(cuts)
+    first = cuts(k);
+    last = cuts(min(k+1,numel(cuts)));
+    span = t_rms(first:last);
+    mode_info.ta = span(1);
+    mode_info.tb = span(end);
+    mode_info.v0 = Vg_rms(first);
+    mode_info.slope = 0;
+    if last > first
+        mode_info.slope = (Vg_rms(last)-Vg_rms(first))/(span(end)-span(1));
+    end
+    was_backup = first>1 && vrt.backup(first-1);
+    if vrt.backup(first) && ~was_backup
+        % Includes a second trip during soft recovery.
+        x_curr(5:6) = 0;
+        mode_info.i_bat0 = 0;
+    elseif ~vrt.backup(first) && was_backup
+        % Capture the outgoing battery current before resetting either PI.
+        vdc = sqrt(max(2*x_curr(1)/p.C_ups,1e-8));
+        mode_info.i_bat0 = -(ctrl.kp_v_bat*(p.v_dc_ref-vdc) + ctrl.ki_v_bat*x_curr(6));
+        mode_info.t_recon = span(1);
+        x_curr(5:6) = 0;
+    end
 
-for k = 1:size(segments, 1)
-    ta   = segments{k, 1};
-    tb   = segments{k, 2};
-    mode = segments{k, 3};
+    if vrt.backup(first)
+        mode_info.mode = 'backup';
+    elseif mode_info.i_bat0 + p.ramp_rec*(span(1)-mode_info.t_recon) < 0
+        % The ramp saturates at zero inside the DAE, even between cuts.
+        mode_info.mode = 'soft_rec';
+    else
+        mode_info.mode = 'online';
+    end
 
-    % Mode-transition integral resets (Section II-D)
-    if k > 1
-        prev_mode = segments{k-1, 3};
-        if strcmp(prev_mode, 'online') && strcmp(mode, 'backup')
-            x_curr(5) = 0.0;  % Reset xi_afe
-        elseif strcmp(prev_mode, 'backup') && strcmp(mode, 'soft_rec')
-            v_dc_now = sqrt(max(2.0 * x_curr(1) / p.C_ups, 1e-8));
-            i_bat_at_recon = -(ctrl.kp_v_bat * (1.0 - v_dc_now) + ctrl.ki_v_bat * x_curr(6));
-            x_curr(6) = 0.0;  % Reset xi_bat
-            x_curr(5) = 0.0;  % Start xi_afe from 0
+    if first < last
+        [ts, X_seg] = ode15s(@(t,x) rms_ode_wrapper(t,x,p,ctrl,mode_info),span,x_curr,opts);
+        if ts(end) < span(end)-1e-12
+            error('DC_RMS_Normal:Integration','Integration stopped at %.9g s.',ts(end));
         end
+        x_curr = X_seg(end,:)';
+        % For a two-point tspan ode15s can return internal steps. Only
+        % the initial sample is stored here. The next segment owns the edge.
+        count = last-first;
+    else
+        X_seg = x_curr';
+        count = 1;  % Last sample, including any switch at the horizon.
     end
-
-    mode_info.mode    = mode;
-    mode_info.ta      = ta;
-    mode_info.tb      = tb;
-    mode_info.t_recon = t_recon;
-    mode_info.i_bat0  = i_bat_at_recon;
-
-    n_seg  = round((tb - ta) / dt) + 1;
-    t_span = linspace(ta, tb, n_seg)';
-
-    [~, X_seg] = ode15s(@(t, x) rms_ode_wrapper(t, x, p, ctrl, mode_info), t_span, x_curr, opts);
-    x_curr = X_seg(end, :)';
-
-    start_idx = 1;
-    if k > 1
-        start_idx = 2; % Avoid duplicating shared boundary point
-    end
-
-    for j = start_idx:n_seg
-        [~, alg] = rms_datacenter_dae(t_span(j), X_seg(j, :)', p, ctrl, mode_info);
-        t_rms(cursor)      = t_span(j);
-        Vg_rms(cursor)     = alg.V_g;
-        Pg_raw(cursor)     = alg.p_g;
-        Id_rms(cursor)     = alg.i_cv_d;
-        Vdc_rms(cursor)    = alg.v_dc;
-        Vpfc_rms(cursor)   = alg.v_pfc;
-        Peq_rms(cursor)    = alg.p_eq;
-        Xi_pfc_rms(cursor) = alg.xi_pfc;
-        cursor = cursor + 1;
+    for j = 1:count
+        idx = first+j-1;
+        [~,alg] = rms_datacenter_dae(span(j),X_seg(j,:)',p,ctrl,mode_info);
+        Pg_raw(idx)     = alg.p_g;
+        Id_rms(idx)     = alg.i_cv_d;
+        Ibat_rms(idx)   = alg.i_bat;
+        Vdc_rms(idx)    = alg.v_dc;
+        Vpfc_rms(idx)   = alg.v_pfc;
+        Peq_rms(idx)    = alg.p_eq;
+        Xi_pfc_rms(idx) = alg.xi_pfc;
     end
 end
 
 % Apply 20 ms power-meter smoothing filter to RMS grid active power
 Pg_rms = first_order_lpf(Pg_raw, dt, 0.020);
+
+% The archived EMT data enter only after the RMS trajectory is complete.
+emt_file = fullfile(fileparts(mfilename('fullpath')),'Normal_EMT_PerUnit_Data.xlsx');
+T_emt = readtable(emt_file,'Sheet','EMT_PerUnit_Data');
+t_emt = T_emt.Time_s;
+assert(numel(t_emt)==N_tot && max(abs(t_emt-t_rms))<1e-9, ...
+    'Expected the archived EMT record on the 0.5 ms comparison grid.');
 
 %% 3b. Period-Averaging Ripple Consistency Check (PFC 2*omega Ripple)
 ripple = estimate_pfc_ripple(t_rms, Peq_rms, Vpfc_rms, Xi_pfc_rms, p, T_emt.Vpsu_a_pu);
@@ -178,48 +193,40 @@ set(0, 'DefaultTextFontSize', 9);
 set(0, 'DefaultAxesLineWidth', 0.6);
 
 %% 5. Figure 1 (1.0 - 5.0 s): Load Ramp-Up & Voltage Ride-Through
-m1 = (t_emt >= 1.0) & (t_emt <= 5.0);
-t1 = t_emt(m1) - 1.0;
-t_bat_a = t_trip  - 1.0;   % Shifted start of battery backup mode (1.2595 s)
-t_bat_b = t_recon - 1.0;   % Shifted end of battery backup mode   (2.5100 s)
+m1 = (t_rms >= 1.0) & (t_rms <= 5.0);
+t1 = t_rms(m1) - 1.0;
 
 fig1 = figure('Units', 'inches', 'Position', [0.8, 0.9, fig_w, fig_h], 'Color', 'w');
 tl1 = tiledlayout(fig1, 4, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
 
 % (a) Grid Voltage V_g with Light-Gray VRT Envelope
 ax1 = nexttile(tl1); hold on;
-[v_vrt_low, v_vrt_high] = vrt_envelope_profile(t1, Vg_rms(m1));
-h_vrt = fill(ax1, [t1; flipud(t1)], [v_vrt_low; flipud(v_vrt_high)], ...
+h_vrt = fill(ax1, [t1; flipud(t1)], [vrt.low(m1); flipud(vrt.high(m1))], ...
     cols.vrt_fill, 'EdgeColor', cols.vrt_edge, 'LineWidth', 0.55, 'FaceAlpha', 0.50);
-xline(ax1, t_bat_a, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
-xline(ax1, t_bat_b, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
+mark_backup(ax1,vrt,[],cols);
 h_emt = plot(t1, T_emt.Vg_pu(m1), '--', 'Color', cols.emt, 'LineWidth', lws.emt);
-h_rms = plot(t1, Vg_rms(m1), '-', 'Color', cols.rms, 'LineWidth', lws.rms);
+h_rms = plot(t1, vrt.voltage(m1), '-', 'Color', cols.rms, 'LineWidth', lws.rms);
 ylabel('$V_g$ (p.u.)', 'Interpreter', 'latex');
 ylim([0.38, 1.32]); xlim([0, 4]);
 format_ieee_ax(ax1, false);
 
 % (b) Grid Active Power p_g with Battery Backup Mode shading
 ax_pg1 = nexttile(tl1); hold on;
-h_bat = fill(ax_pg1, [t_bat_a, t_bat_b, t_bat_b, t_bat_a], [-0.04, -0.04, 0.72, 0.72], ...
-    cols.bat_fill, 'EdgeColor', 'none', 'FaceAlpha', 0.35);
-xline(ax_pg1, t_bat_a, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
-xline(ax_pg1, t_bat_b, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
+h_bat = mark_backup(ax_pg1,vrt,[-0.04 0.72],cols);
 plot(t1, T_emt.Pg_pu(m1), '--', 'Color', cols.emt, 'LineWidth', lws.emt, 'HandleVisibility', 'off');
 plot(t1, Pg_rms(m1), '-', 'Color', cols.rms, 'LineWidth', lws.rms, 'HandleVisibility', 'off');
 ylabel('$p_g$ (p.u.)', 'Interpreter', 'latex');
 ylim([-0.04, 0.72]); xlim([0, 4]);
 format_ieee_ax(ax_pg1, false);
-lgd_bat = legend(ax_pg1, h_bat, {'Battery backup'}, ...
-    'Location', 'southeast', 'Box', 'off', 'FontSize', 7.5, 'AutoUpdate', 'off');
-lgd_bat.ItemTokenSize = [12, 6];
+if ~isempty(h_bat)
+    lgd_bat = legend(ax_pg1,h_bat,{'Battery backup'}, ...
+        'Location','southeast','Box','off','FontSize',7.5,'AutoUpdate','off');
+    lgd_bat.ItemTokenSize = [12,6];
+end
 
 % (c) UPS DC-Link Voltage v_{dc}
 ax = nexttile(tl1); hold on;
-fill(ax, [t_bat_a, t_bat_b, t_bat_b, t_bat_a], [0.92, 0.92, 1.03, 1.03], ...
-    cols.bat_fill, 'EdgeColor', 'none', 'FaceAlpha', 0.35, 'HandleVisibility', 'off');
-xline(ax, t_bat_a, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
-xline(ax, t_bat_b, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
+mark_backup(ax,vrt,[0.92 1.03],cols);
 plot(t1, T_emt.Vdc_ups_pu(m1), '--', 'Color', cols.emt, 'LineWidth', lws.emt);
 plot(t1, Vdc_rms(m1), '-', 'Color', cols.rms, 'LineWidth', lws.rms);
 ylabel('$v_{\mathrm{dc}}$ (p.u.)', 'Interpreter', 'latex');
@@ -228,10 +235,7 @@ format_ieee_ax(ax, false);
 
 % (d) PSU DC-Link Voltage (3-Phase EMT + RMS + Analytic +/- dv_pfc Envelope)
 ax_pfc1 = nexttile(tl1); hold on;
-fill(ax_pfc1, [t_bat_a, t_bat_b, t_bat_b, t_bat_a], [0.92, 0.92, 1.18, 1.18], ...
-    cols.bat_fill, 'EdgeColor', 'none', 'FaceAlpha', 0.35, 'HandleVisibility', 'off');
-xline(ax_pfc1, t_bat_a, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
-xline(ax_pfc1, t_bat_b, ':', 'Color', cols.bat_edge, 'LineWidth', 0.75, 'HandleVisibility', 'off');
+mark_backup(ax_pfc1,vrt,[0.92 1.18],cols);
 h_pa   = plot(t1, T_emt.Vpsu_a_pu(m1), '-', 'Color', cols.pa, 'LineWidth', lws.psu);
 h_pb   = plot(t1, T_emt.Vpsu_b_pu(m1), '-', 'Color', cols.pb, 'LineWidth', lws.psu);
 h_pc   = plot(t1, T_emt.Vpsu_c_pu(m1), '-', 'Color', cols.pc, 'LineWidth', lws.psu);
@@ -372,30 +376,24 @@ function ripple = estimate_pfc_ripple(t, p_eq_av, v_pfc_av, xi_pfc_av, p, Vpsu_a
     fprintf('======================================================================\n\n');
 end
 
-function [v_low, v_high] = vrt_envelope_profile(t, Vg)
-% VRT_ENVELOPE_PROFILE Computes the piecewise-constant (sample-and-hold)
-% PSCAD VRT ride-through envelope [v_low, v_high].
-    N = numel(t);
-    v_low  = 0.90 * ones(N, 1);
-    v_high = 1.10 * ones(N, 1);
-
-    tau = 0.0;
-    for k = 1:N
-        if k > 1
-            dt_k = t(k) - t(k-1);
-        else
-            dt_k = 0.0;
+function h = mark_backup(ax,vrt,limits,cols)
+% Clip all backup intervals to Figure 1's 1-5 s window, including an
+% interval still open at the end. Draw markers only at actual mode changes.
+    h = [];
+    stops = [vrt.reconnect; Inf];
+    if ~isempty(limits)
+        for n = 1:numel(vrt.trip)
+            a = max(vrt.trip(n),1)-1;
+            b = min(stops(n),5)-1;
+            if b > a
+                h = fill(ax,[a b b a],limits([1 1 2 2]),cols.bat_fill, ...
+                    'EdgeColor','none','FaceAlpha',0.35);
+            end
         end
-
-        if Vg(k) >= 0.90 && Vg(k) <= 1.10
-            tau = 0.0;
-            v_low(k)  = 0.90;
-            v_high(k) = 1.10;
-        else
-            tau = min(tau + dt_k, 2.0);
-            v_low(k)  = interp1([0.0, 0.5, 1.5, 2.0], [0.5, 0.5, 0.7, 0.9], tau, 'next');
-            v_high(k) = interp1([0.0, 1.0, 2.0],      [1.3, 1.2, 1.1],      tau, 'next');
-        end
+    end
+    edges = [vrt.trip; vrt.reconnect];
+    for edge = edges(edges>=1 & edges<=5)'
+        xline(ax,edge-1,':','Color',cols.bat_edge,'LineWidth',0.75,'HandleVisibility','off');
     end
 end
 
@@ -520,7 +518,7 @@ function [dx, alg] = rms_datacenter_dae(t, x, p, ctrl, mode_info)
     v_pfc  = sqrt(max(2.0 * E_pfc  / p.C_pfc,  1e-8));
     v_buck = sqrt(max(2.0 * E_buck / p.C_buck, 1e-8));
 
-    V_g = voltage_dip_profile(t);
+    V_g = mode_info.v0 + mode_info.slope*(t-mode_info.ta);
     is_backup = strcmp(mode_info.mode, 'backup');
     S_r  = double(~is_backup);
     S_i  = 1.0;
@@ -575,6 +573,7 @@ function [dx, alg] = rms_datacenter_dae(t, x, p, ctrl, mode_info)
     alg.V_g    = V_g;
     alg.p_g    = p_g;
     alg.i_cv_d = i_cv_d;
+    alg.i_bat  = i_bat;
     alg.v_dc   = v_dc;
     alg.v_iv_d = v_iv_d;
     alg.i_iv_d = i_iv_d;
@@ -613,20 +612,6 @@ function x0 = compute_steady_state_ic(p, ctrl, p_load_local_pu)
         xi_pfc0;
         xi_buck0;
     ];
-end
-
-function V_g = voltage_dip_profile(t)
-    if t <= 2.0
-        V_g = 1.0;
-    elseif t < 2.055
-        V_g = 1.0 - 10.0 * (t - 2.0);
-    elseif t <= 2.5
-        V_g = 0.45;
-    elseif t < 3.6
-        V_g = 0.45 + 0.5 * (t - 2.5);
-    else
-        V_g = 1.0;
-    end
 end
 
 function p_pu = load_square_profile(t)
